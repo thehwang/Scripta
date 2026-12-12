@@ -4,12 +4,38 @@ import ScriptaCore
 struct SessionMetadata: Codable {
     let date: Date
     let duration: TimeInterval
-    let entryCount: Int
+    var entryCount: Int
     let language: String
-    let hasSummary: Bool
+    var hasSummary: Bool
     let hasAudio: Bool
     var title: String?
     var scheduledRecordingId: String?
+    var transcriptStatus: String?
+    var transcriptEngine: String?
+
+    init(
+        date: Date,
+        duration: TimeInterval,
+        entryCount: Int,
+        language: String,
+        hasSummary: Bool,
+        hasAudio: Bool,
+        title: String? = nil,
+        scheduledRecordingId: String? = nil,
+        transcriptStatus: String? = nil,
+        transcriptEngine: String? = nil
+    ) {
+        self.date = date
+        self.duration = duration
+        self.entryCount = entryCount
+        self.language = language
+        self.hasSummary = hasSummary
+        self.hasAudio = hasAudio
+        self.title = title
+        self.scheduledRecordingId = scheduledRecordingId
+        self.transcriptStatus = transcriptStatus
+        self.transcriptEngine = transcriptEngine
+    }
 }
 
 struct MeetingSession: Identifiable {
@@ -22,6 +48,7 @@ struct MeetingSession: Identifiable {
     let hasSummary: Bool
     let hasAudio: Bool
     let title: String?
+    let transcriptStatus: SessionTranscriptStatus?
 
     var displayTitle: String {
         if let title, !title.isEmpty { return title }
@@ -71,13 +98,16 @@ final class MeetingStore: ObservableObject {
             }
 
             let transcriptURL = folderURL.appendingPathComponent("transcript.md")
-            guard fm.fileExists(atPath: transcriptURL.path) else { return nil }
-
             let metaURL = folderURL.appendingPathComponent("session.json")
-            if let metaData = try? Data(contentsOf: metaURL) {
+            let hasTranscript = fm.fileExists(atPath: transcriptURL.path)
+            let hasMeta = fm.fileExists(atPath: metaURL.path)
+            guard hasTranscript || hasMeta else { return nil }
+
+            if hasMeta, let metaData = try? Data(contentsOf: metaURL) {
                 let decoder = JSONDecoder()
                 decoder.dateDecodingStrategy = .iso8601
                 if let meta = try? decoder.decode(SessionMetadata.self, from: metaData) {
+                    let status = meta.transcriptStatus.flatMap(SessionTranscriptStatus.init(rawValue:))
                     return MeetingSession(
                         id: folderURL.lastPathComponent,
                         folderURL: folderURL,
@@ -87,10 +117,13 @@ final class MeetingStore: ObservableObject {
                         language: meta.language,
                         hasSummary: meta.hasSummary,
                         hasAudio: meta.hasAudio,
-                        title: meta.title
+                        title: meta.title,
+                        transcriptStatus: status
                     )
                 }
             }
+
+            guard hasTranscript else { return nil }
 
             let date = parseDateFromFolderName(folderURL.lastPathComponent) ?? Date()
             let summaryExists = fm.fileExists(atPath: folderURL.appendingPathComponent("summary.md").path)
@@ -107,7 +140,8 @@ final class MeetingStore: ObservableObject {
                 language: "en-US",
                 hasSummary: summaryExists,
                 hasAudio: audioExists,
-                title: nil
+                title: nil,
+                transcriptStatus: .final
             )
         }
 

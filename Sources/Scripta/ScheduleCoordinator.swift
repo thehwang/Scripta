@@ -264,7 +264,7 @@ final class ScheduleCoordinator: ObservableObject {
 
     /// User stopped (or auto-stopped) capture — persist terminal status before export finishes so we don't re-arm.
     private func markScheduledCaptureEndedIfStopping() {
-        guard recorder.state == .transcribing else { return }
+        guard recorder.state == .transcribing || recorder.state == .finalizing else { return }
         guard let scheduleId = activeRecordingScheduleId ?? recorder.scheduledRecordingId else { return }
         guard store.item(id: scheduleId)?.status == .recording else { return }
         store.updateStatus(id: scheduleId, status: .completed)
@@ -276,7 +276,7 @@ final class ScheduleCoordinator: ObservableObject {
             let scheduleId = item.id
             let linkedToActiveCapture = recorder.isRecording
                 && (activeRecordingScheduleId == scheduleId || recorder.scheduledRecordingId == scheduleId)
-            let finishingScheduledExport = recorder.state == .transcribing
+            let finishingScheduledExport = (recorder.state == .transcribing || recorder.state == .finalizing)
                 && (activeRecordingScheduleId == scheduleId || recorder.scheduledRecordingId == scheduleId)
 
             if linkedToActiveCapture || finishingScheduledExport {
@@ -337,7 +337,7 @@ final class ScheduleCoordinator: ObservableObject {
             switch recorder.state {
             case .idle, .completed, .failed:
                 return
-            case .recording, .transcribing:
+            case .recording, .transcribing, .finalizing:
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Thin wrapper so Agents can invoke `scripta` without colliding with the Scripta.app
+# binary name on case-insensitive APFS (Scripta vs scripta).
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN_DIR="${SCRIPTA_BIN_DIR:-}"
+if [ -z "$BIN_DIR" ]; then
+  BIN_DIR="$(cd "$ROOT" && swift build --show-bin-path 2>/dev/null)"
+fi
+CLI="$BIN_DIR/scripta-cli"
+if [ ! -x "$CLI" ]; then
+  echo "scripta-cli not found at $CLI — run: swift build --product scripta-cli" >&2
+  exit 3
+fi
+exec "$CLI" "$@"

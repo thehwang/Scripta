@@ -229,7 +229,7 @@ struct ContentView: View {
         if recorder.state == .recording {
             resetSummaryUI()
         }
-        if recorder.state == .completed && summaryModelManager.isReady && !recorder.suppressAutoSummary {
+        if recorder.canSummarize && summaryModelManager.isReady && !recorder.suppressAutoSummary {
             showSummary = true
         }
         if recorder.state != .recording {
@@ -524,7 +524,7 @@ struct ContentView: View {
                         .foregroundStyle(Theme.accent)
                 }
                 .buttonStyle(.plain)
-                .disabled(recorder.state == .transcribing)
+                .disabled(recorder.isBusyAfterStop)
             }
 
             Button {
@@ -600,6 +600,18 @@ struct ContentView: View {
 
             if recorder.isRecording {
                 recordingBadge
+            } else if recorder.state == .finalizing {
+                Text("Final transcript")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.accentSoft)
+                    .textCase(.uppercase)
+                    .tracking(1)
+            } else if recorder.transcriptStatus == .finalFailed {
+                Text("Final failed")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.redBright)
+                    .textCase(.uppercase)
+                    .tracking(1)
             } else {
                 Text(recorder.state.rawValue)
                     .font(.system(size: 11, weight: .semibold))
@@ -1189,7 +1201,10 @@ struct ContentView: View {
 
     private var bottomBarTrailingControls: some View {
         HStack(spacing: 8) {
-            if recorder.state == .completed && !recorder.entries.isEmpty {
+            if recorder.canRetryFinalTranscription {
+                retryFinalButton
+            }
+            if recorder.canSummarize {
                 summaryButton
             }
             echoCancellationControl
@@ -1230,8 +1245,28 @@ struct ContentView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .disabled(recorder.isRecording || recorder.state == .transcribing)
+        .disabled(recorder.isRecording || recorder.isBusyAfterStop)
         .help(recorder.echoCancellationMode.helpText)
+    }
+
+    private var retryFinalButton: some View {
+        Button {
+            recorder.retryFinalTranscription()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12))
+                Text("Retry Final")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(Theme.accentSoft)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(Theme.accent.opacity(0.15), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Re-run local Whisper final transcription from saved audio")
     }
 
     private var summaryButton: some View {
@@ -1251,8 +1286,12 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .disabled(!summaryModelManager.isReady || summaryService.isGenerating)
-        .help(summaryModelManager.isReady ? "Generate AI summary" : "Connect Ollama and select a model first")
+        .disabled(!summaryModelManager.isReady || summaryService.isGenerating || !recorder.canSummarize)
+        .help(
+            recorder.canSummarize
+                ? (summaryModelManager.isReady ? "Generate AI summary from final transcript" : "Connect Ollama and select a model first")
+                : "Waiting for final Whisper transcript"
+        )
         .accessibilityIdentifier("SummarizeButton")
     }
 
@@ -1273,8 +1312,8 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .disabled(recorder.state == .transcribing)
-        .opacity(recorder.state == .transcribing ? 0.4 : 1)
+        .disabled(recorder.isBusyAfterStop)
+        .opacity(recorder.isBusyAfterStop ? 0.4 : 1)
         .accessibilityIdentifier("RecordButton")
     }
 
@@ -1495,10 +1534,15 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .opacity(recorder.isRecording ? 0.5 : 1.0)
+        .help(
+            recorder.saveAudio
+                ? "Keep mic/system audio files in the session folder after final transcription"
+                : "Discard audio after final transcription (final transcript still generated)"
+        )
     }
 
     private var keepAwakeButton: some View {
-        let activeForSession = recorder.isRecording || recorder.state == .transcribing
+        let activeForSession = recorder.isRecording || recorder.isBusyAfterStop
         return Button {
             preventSleepWhileRecording.toggle()
         } label: {
@@ -1608,10 +1652,11 @@ struct ContentView: View {
     }
 
     private func generateSummary() {
+        guard recorder.canSummarize else { return }
         showSummary = true
         Task {
             await summaryService.generateSummary(
-                from: recorder.entries,
+                fromTranscriptText: recorder.finalTranscriptText,
                 modelName: summaryModelManager.selectedModel,
                 outputLanguageInstruction: MeetingLanguage.outputLanguageInstruction(for: recorder.recognitionLanguage)
             )
@@ -1624,8 +1669,16 @@ struct ContentView: View {
     private func saveSummaryToExport() {
         let path = recorder.exportedFilePath
         guard !path.isEmpty, !summaryService.streamingText.isEmpty else { return }
-        let summaryURL = URL(fileURLWithPath: path).appendingPathComponent("summary.md")
+        let sessionDir = URL(fileURLWithPath: path)
+        let summaryURL = sessionDir.appendingPathComponent("summary.md")
         try? summaryService.streamingText.write(to: summaryURL, atomically: true, encoding: .utf8)
+        ScriptExporter.updateTranscriptStatus(
+            in: sessionDir,
+            status: .final,
+            entryCount: nil,
+            engine: nil,
+            hasSummary: true
+        )
     }
 
     // MARK: - Translation

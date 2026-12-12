@@ -3,19 +3,18 @@ import ScriptaCore
 
 enum ScriptExporter {
 
-    /// Per-session export: creates a timestamped folder containing transcript
-    /// and optionally copies audio files into it.
-    static func exportSession(
-        content: String,
-        translatedContent: String? = nil,
+    /// Creates a session folder with audio + `session.json`.
+    /// Does **not** write live captions to disk — `transcript.md` is Final-only.
+    static func exportSessionShell(
         micAudioURL: URL?,
         systemAudioURL: URL?,
+        persistAudio: Bool,
         startedAt: Date?,
         endedAt: Date? = nil,
-        entryCount: Int = 0,
         language: String = "en-US",
         title: String? = nil,
-        scheduledRecordingId: UUID? = nil
+        scheduledRecordingId: UUID? = nil,
+        transcriptStatus: String = SessionTranscriptStatus.finalizing.rawValue
     ) throws -> URL {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -29,34 +28,22 @@ enum ScriptExporter {
         let sessionDir = baseDir.appendingPathComponent(folderName, isDirectory: true)
         try fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
 
-        let transcriptURL = sessionDir.appendingPathComponent("transcript.md")
-        try content.write(to: transcriptURL, atomically: true, encoding: .utf8)
-
-        if let translatedContent {
-            let translatedURL = sessionDir.appendingPathComponent("transcript-bilingual.md")
-            try translatedContent.write(to: translatedURL, atomically: true, encoding: .utf8)
-        }
-
-        let hasAudio: Bool
-        if let src = micAudioURL, fm.fileExists(atPath: src.path) {
-            let dst = sessionDir.appendingPathComponent("audio-mic.m4a")
-            try? fm.removeItem(at: dst)
-            try fm.moveItem(at: src, to: dst)
-            hasAudio = true
-        } else if let src = systemAudioURL, fm.fileExists(atPath: src.path) {
-            hasAudio = true
-            let dst = sessionDir.appendingPathComponent("audio-system.m4a")
-            try? fm.removeItem(at: dst)
-            try fm.moveItem(at: src, to: dst)
+        var hasAudio = false
+        if persistAudio {
+            if let src = micAudioURL, fm.fileExists(atPath: src.path) {
+                let dst = sessionDir.appendingPathComponent("audio-mic.m4a")
+                try? fm.removeItem(at: dst)
+                try fm.copyItem(at: src, to: dst)
+                hasAudio = true
+            }
+            if let src = systemAudioURL, fm.fileExists(atPath: src.path) {
+                let dst = sessionDir.appendingPathComponent("audio-system.m4a")
+                try? fm.removeItem(at: dst)
+                try fm.copyItem(at: src, to: dst)
+                hasAudio = true
+            }
         } else {
-            hasAudio = false
-        }
-
-        if let src = systemAudioURL, fm.fileExists(atPath: src.path),
-           !fm.fileExists(atPath: sessionDir.appendingPathComponent("audio-system.m4a").path) {
-            let dst = sessionDir.appendingPathComponent("audio-system.m4a")
-            try? fm.removeItem(at: dst)
-            try fm.moveItem(at: src, to: dst)
+            hasAudio = (micAudioURL != nil) || (systemAudioURL != nil)
         }
 
         let duration: TimeInterval
@@ -71,22 +58,48 @@ enum ScriptExporter {
         let metadata = SessionMetadata(
             date: startedAt ?? Date(),
             duration: duration,
-            entryCount: entryCount,
+            entryCount: 0,
             language: language,
             hasSummary: false,
-            hasAudio: hasAudio,
+            hasAudio: persistAudio && hasAudio,
             title: title,
-            scheduledRecordingId: scheduledRecordingId?.uuidString
+            scheduledRecordingId: scheduledRecordingId?.uuidString,
+            transcriptStatus: transcriptStatus,
+            transcriptEngine: nil
         )
+        try writeMetadata(metadata, to: sessionDir)
+        return sessionDir
+    }
+
+    static func writeMetadata(_ metadata: SessionMetadata, to sessionDir: URL) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = .prettyPrinted
-        if let jsonData = try? encoder.encode(metadata) {
-            let metaURL = sessionDir.appendingPathComponent("session.json")
-            try? jsonData.write(to: metaURL)
-        }
+        let jsonData = try encoder.encode(metadata)
+        let metaURL = sessionDir.appendingPathComponent("session.json")
+        try jsonData.write(to: metaURL, options: .atomic)
+    }
 
-        return sessionDir
+    static func updateTranscriptStatus(
+        in sessionDir: URL,
+        status: SessionTranscriptStatus,
+        entryCount: Int?,
+        engine: String?,
+        hasSummary: Bool? = nil
+    ) {
+        let metaURL = sessionDir.appendingPathComponent("session.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard
+            let data = try? Data(contentsOf: metaURL),
+            var meta = try? decoder.decode(SessionMetadata.self, from: data)
+        else { return }
+
+        meta.transcriptStatus = status.rawValue
+        if let entryCount { meta.entryCount = entryCount }
+        if let engine { meta.transcriptEngine = engine }
+        if let hasSummary { meta.hasSummary = hasSummary }
+        try? writeMetadata(meta, to: sessionDir)
     }
 
     static func makeScriptFileContent(startedAt: Date?, endedAt: Date?, entries: [TranscriptEntry]) -> String {

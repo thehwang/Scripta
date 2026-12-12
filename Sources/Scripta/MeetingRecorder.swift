@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import ScriptaCore
+import ScriptaServices
 import Speech
 
 final class MeetingRecorder: NSObject, ObservableObject {
@@ -10,6 +11,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         case idle = "Idle"
         case recording = "Recording"
         case transcribing = "Transcribing"
+        case finalizing = "Finalizing"
         case completed = "Completed"
         case failed = "Failed"
     }
@@ -18,6 +20,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published private(set) var statusMessage: String = "Ready to start meeting capture."
     @Published var entries: [TranscriptEntry] = []
     @Published private(set) var finalScript: String = ""
+    @Published private(set) var finalTranscriptText: String = ""
+    @Published private(set) var transcriptStatus: SessionTranscriptStatus?
     @Published private(set) var exportedFilePath: String = ""
     @Published private(set) var lastError: String = ""
     @Published var saveAudio: Bool = true
@@ -29,6 +33,15 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     var isRecording: Bool { state == .recording }
+    var isBusyAfterStop: Bool { state == .transcribing || state == .finalizing }
+    var canSummarize: Bool {
+        state == .completed
+            && transcriptStatus == .final
+            && !finalTranscriptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var canRetryFinalTranscription: Bool {
+        state == .completed && transcriptStatus == .finalFailed && !exportedFilePath.isEmpty
+    }
 
     private(set) var suppressAutoSummary = false
     private(set) var sessionTitle: String?
@@ -47,7 +60,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     func syncSleepAssertionWithPreference() {
-        let shouldHold = (state == .recording || state == .transcribing) && preventSleepWhileRecording
+        let shouldHold = (state == .recording || state == .transcribing || state == .finalizing)
+            && preventSleepWhileRecording
         if shouldHold {
             sleepAssertion.acquire()
         } else {
@@ -101,6 +115,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var systemAudioFile: AVAudioFile?
     private var micTempURL: URL?
     private var systemTempURL: URL?
+    private var pendingFinalMicURL: URL?
+    private var pendingFinalSysURL: URL?
+    private var finalizationTask: Task<Void, Never>?
+    private var finalizationGeneration = UUID()
 
     private var systemRequest: SFSpeechAudioBufferRecognitionRequest?
     private var systemTask: SFSpeechRecognitionTask?
@@ -205,7 +223,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
             recordingStartedAt = Date()
             recordingEndedAt = nil
             state = .recording
-            statusMessage = "Recording — dual channel (You: whisper.cpp, Remote: SFSpeech)..."
+            statusMessage = "Live captions — You: whisper.cpp, Remote: SFSpeech…"
             syncSleepAssertionWithPreference()
 
             try await beginRecordingPipeline()
@@ -258,7 +276,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     func stopRecording() {
         guard state == .recording else { return }
         state = .transcribing
-        statusMessage = "Finishing transcription..."
+        statusMessage = "Finishing live captions…"
         mplog("stopRecording: transitioning to transcribing")
         recordingEndedAt = Date()
         syncSleepAssertionWithPreference()
@@ -277,6 +295,19 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 self.finishAndExport()
             }
         }
+    }
+
+    func retryFinalTranscription() {
+        guard canRetryFinalTranscription else { return }
+        let sessionDir = URL(fileURLWithPath: exportedFilePath)
+        let mic = pendingFinalMicURL
+            ?? sessionDir.appendingPathComponent("audio-mic.m4a")
+        let sys = pendingFinalSysURL
+            ?? sessionDir.appendingPathComponent("audio-system.m4a")
+        let fm = FileManager.default
+        let micURL = fm.fileExists(atPath: mic.path) ? mic : nil
+        let sysURL = fm.fileExists(atPath: sys.path) ? sys : nil
+        startFinalTranscription(sessionDir: sessionDir, micURL: micURL, systemURL: sysURL)
     }
 
     // MARK: Setup
@@ -301,6 +332,13 @@ final class MeetingRecorder: NSObject, ObservableObject {
         micAudioFile = nil; systemAudioFile = nil
         micToWhisperConverter = nil
         micTempURL = nil; systemTempURL = nil
+        pendingFinalMicURL = nil
+        pendingFinalSysURL = nil
+        finalizationTask?.cancel()
+        finalizationTask = nil
+        finalizationGeneration = UUID()
+        finalTranscriptText = ""
+        transcriptStatus = nil
         whisperEngine.reset()
         stopPipelineWatchdog()
         sleepAssertion.release()
@@ -1011,7 +1049,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     ]
 
     private func startAudioWriters() {
-        guard saveAudio else { return }
+        // Always capture temp audio for Final Whisper; `saveAudio` only controls persistence.
         let tmp = FileManager.default.temporaryDirectory
 
         micTempURL = tmp.appendingPathComponent("mp_mic_\(UUID().uuidString).m4a")
@@ -1112,11 +1150,6 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     private func stopAudioWriters(completion: @escaping (URL?, URL?) -> Void) {
-        guard saveAudio else {
-            completion(nil, nil)
-            return
-        }
-
         let micURL = micTempURL
         let sysURL = systemTempURL
 
@@ -1144,8 +1177,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     // MARK: Finish & export
 
     private func finishAndExport() {
-        guard state != .completed else { return }
-        mplog("finishAndExport: \(entries.count) entries")
+        guard state == .transcribing else { return }
+        mplog("finishAndExport: live entries=\(entries.count) (not written to disk)")
 
         stopAudioWriters { [weak self] micURL, sysURL in
             self?.doExport(micAudioURL: micURL, systemAudioURL: sysURL)
@@ -1153,44 +1186,173 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     private func doExport(micAudioURL: URL?, systemAudioURL: URL?) {
-        let content = ScriptExporter.makeScriptFileContent(
-            startedAt: recordingStartedAt,
-            endedAt: recordingEndedAt ?? Date(),
-            entries: entries
-        )
-        let translatedContent = ScriptExporter.makeTranslatedContent(
-            startedAt: recordingStartedAt,
-            endedAt: recordingEndedAt ?? Date(),
-            entries: entries
-        )
-        finalScript = entries.map { "[\($0.speaker)] \($0.text)" }.joined(separator: "\n")
-
         do {
-            let sessionDir = try ScriptExporter.exportSession(
-                content: content,
-                translatedContent: translatedContent,
+            let sessionDir = try ScriptExporter.exportSessionShell(
                 micAudioURL: micAudioURL,
                 systemAudioURL: systemAudioURL,
+                persistAudio: saveAudio,
                 startedAt: recordingStartedAt,
                 endedAt: recordingEndedAt ?? Date(),
-                entryCount: entries.count,
                 language: languageForCapture,
                 title: sessionTitle,
-                scheduledRecordingId: scheduledRecordingId
+                scheduledRecordingId: scheduledRecordingId,
+                transcriptStatus: SessionTranscriptStatus.finalizing.rawValue
             )
             exportedFilePath = sessionDir.path
-            state = .completed
-            let folderName = sessionDir.lastPathComponent
-            if scheduledRecordingId != nil {
-                let name = sessionTitle ?? "Meeting"
-                statusMessage = "Scheduled \"\(name)\" ended — saved to \(folderName)."
-            } else {
-                let hasAudio = micAudioURL != nil || systemAudioURL != nil
-                statusMessage = "Completed. Exported to session folder\(hasAudio ? " (with audio)" : "")."
+
+            let fm = FileManager.default
+            let persistedMic = sessionDir.appendingPathComponent("audio-mic.m4a")
+            let persistedSys = sessionDir.appendingPathComponent("audio-system.m4a")
+            let micForFinal = fm.fileExists(atPath: persistedMic.path) ? persistedMic : micAudioURL
+            let sysForFinal = fm.fileExists(atPath: persistedSys.path) ? persistedSys : systemAudioURL
+            pendingFinalMicURL = micForFinal
+            pendingFinalSysURL = sysForFinal
+
+            // Drop temp copies that were persisted into the session folder.
+            if saveAudio {
+                if let micAudioURL, micForFinal != micAudioURL {
+                    try? fm.removeItem(at: micAudioURL)
+                }
+                if let systemAudioURL, sysForFinal != systemAudioURL {
+                    try? fm.removeItem(at: systemAudioURL)
+                }
             }
-            mplog("doExport: exported to \(sessionDir.path)")
+
+            startFinalTranscription(sessionDir: sessionDir, micURL: micForFinal, systemURL: sysForFinal)
+            mplog("doExport: session shell at \(sessionDir.path); starting Final Whisper")
         } catch {
             setFailure("Failed to export: \(error.localizedDescription)")
+        }
+    }
+
+    private func startFinalTranscription(sessionDir: URL, micURL: URL?, systemURL: URL?) {
+        finalizationTask?.cancel()
+        let generation = UUID()
+        finalizationGeneration = generation
+
+        state = .finalizing
+        transcriptStatus = .finalizing
+        finalTranscriptText = ""
+        finalScript = ""
+        lastError = ""
+        statusMessage = "Generating final transcript…"
+        syncSleepAssertionWithPreference()
+        ScriptExporter.updateTranscriptStatus(
+            in: sessionDir,
+            status: .finalizing,
+            entryCount: 0,
+            engine: nil
+        )
+
+        // Free realtime whisper Metal context before file ASR (reloadable next session).
+        whisperEngine.unloadModel()
+
+        let language = languageForCapture
+        finalizationTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let result: Result<TranscriptionResult, Error>
+            do {
+                let transcription = try SessionFinalTranscription.transcribeMixed(
+                    micURL: micURL,
+                    systemURL: systemURL,
+                    recognitionLanguage: language
+                )
+                try SessionFinalTranscription.writeFinalArtifacts(result: transcription, to: sessionDir)
+                result = .success(transcription)
+            } catch {
+                result = .failure(error)
+            }
+
+            await MainActor.run { [weak self] in
+                guard let recorder = self else { return }
+                guard recorder.finalizationGeneration == generation else { return }
+                switch result {
+                case .success(let transcription):
+                    recorder.applyFinalSuccess(
+                        transcription,
+                        sessionDir: sessionDir,
+                        micURL: micURL,
+                        systemURL: systemURL
+                    )
+                case .failure(let error):
+                    recorder.applyFinalFailure(
+                        error,
+                        sessionDir: sessionDir,
+                        micURL: micURL,
+                        systemURL: systemURL
+                    )
+                }
+            }
+        }
+    }
+
+    private func applyFinalSuccess(
+        _ transcription: TranscriptionResult,
+        sessionDir: URL,
+        micURL: URL?,
+        systemURL: URL?
+    ) {
+        let plain = transcription.text
+        finalTranscriptText = plain
+        finalScript = plain
+        transcriptStatus = .final
+        ScriptExporter.updateTranscriptStatus(
+            in: sessionDir,
+            status: .final,
+            entryCount: transcription.segments.count,
+            engine: transcription.engine
+        )
+
+        if !saveAudio {
+            cleanupTempAudio(micURL: micURL, systemURL: systemURL)
+        }
+
+        state = .completed
+        syncSleepAssertionWithPreference()
+        let folderName = sessionDir.lastPathComponent
+        if scheduledRecordingId != nil {
+            let name = sessionTitle ?? "Meeting"
+            statusMessage = "Scheduled \"\(name)\" final transcript ready — \(folderName)."
+        } else {
+            statusMessage = "Final transcript ready (\(transcription.segments.count) segments)."
+        }
+        mplog("Final transcript OK: segments=\(transcription.segments.count) path=\(sessionDir.path)")
+    }
+
+    private func applyFinalFailure(
+        _ error: Error,
+        sessionDir: URL,
+        micURL: URL?,
+        systemURL: URL?
+    ) {
+        transcriptStatus = .finalFailed
+        finalTranscriptText = ""
+        finalScript = ""
+        lastError = error.localizedDescription
+        ScriptExporter.updateTranscriptStatus(
+            in: sessionDir,
+            status: .finalFailed,
+            entryCount: 0,
+            engine: nil
+        )
+        state = .completed
+        syncSleepAssertionWithPreference()
+        statusMessage = "Final transcript failed — live captions were not saved. Retry when ready."
+        mplog("Final transcript FAILED: \(error.localizedDescription)")
+
+        // Keep audio around for retry when possible.
+        if !saveAudio {
+            pendingFinalMicURL = micURL
+            pendingFinalSysURL = systemURL
+        }
+    }
+
+    private func cleanupTempAudio(micURL: URL?, systemURL: URL?) {
+        let fm = FileManager.default
+        if let micURL, micURL.lastPathComponent.hasPrefix("mp_mic_") {
+            try? fm.removeItem(at: micURL)
+        }
+        if let systemURL, systemURL.lastPathComponent.hasPrefix("mp_sys_") {
+            try? fm.removeItem(at: systemURL)
         }
     }
 

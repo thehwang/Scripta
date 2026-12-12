@@ -267,15 +267,23 @@ struct HistoryDetailView: View {
     }
 
     private func regenerateSummary() {
-        let entries = parseTranscriptEntries(transcript)
-        guard !entries.isEmpty else { return }
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
         Task {
-            await summaryService.generateSummary(from: entries, modelName: modelName)
+            // Final Whisper markdown has no speaker labels; summarize raw transcript text.
+            await summaryService.generateSummary(fromTranscriptText: text, modelName: modelName)
             if !summaryService.streamingText.isEmpty {
                 let newSummary = summaryService.streamingText
                 let summaryURL = session.folderURL.appendingPathComponent("summary.md")
                 try? newSummary.write(to: summaryURL, atomically: true, encoding: .utf8)
                 summary = newSummary
+                ScriptExporter.updateTranscriptStatus(
+                    in: session.folderURL,
+                    status: session.transcriptStatus ?? .final,
+                    entryCount: nil,
+                    engine: nil,
+                    hasSummary: true
+                )
             }
         }
     }

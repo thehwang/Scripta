@@ -22,11 +22,26 @@ let translationLinker: [LinkerSetting] =
     ProcessInfo.processInfo.environment["SCRIPTA_HAS_TRANSLATION"] == "1"
     ? [.linkedFramework("Translation")] : []
 
+let whisperLinkerSettings: [LinkerSetting] = [
+    .unsafeFlags([
+        "-LSources/CWhisper/lib",
+        "-lwhisper",
+    ]),
+    .linkedFramework("Accelerate"),
+    .linkedFramework("Metal"),
+    .linkedFramework("MetalKit"),
+    .linkedLibrary("c++"),
+]
+
 let package = Package(
     name: "Scripta",
     platforms: [.macOS(.v14)],
     products: [
+        // NOTE: On case-insensitive APFS, product names Scripta vs scripta collide in
+        // .build/.../debug/. Keep the CLI binary as scripta-cli; use scripts/scripta wrapper.
         .executable(name: "Scripta", targets: ["Scripta"]),
+        .executable(name: "scripta-cli", targets: ["ScriptaCLI"]),
+        .library(name: "ScriptaServices", targets: ["ScriptaServices"]),
     ],
     dependencies: [],
     targets: [
@@ -39,10 +54,31 @@ let package = Package(
             name: "CWhisper",
             path: "Sources/CWhisper/include"
         ),
+        .target(
+            name: "ScriptaServices",
+            dependencies: [
+                "ScriptaCore",
+                "CWhisper",
+            ],
+            path: "Sources/ScriptaServices",
+            swiftSettings: extraSwiftSettings,
+            linkerSettings: whisperLinkerSettings
+        ),
+        .executableTarget(
+            name: "ScriptaCLI",
+            dependencies: [
+                "ScriptaCore",
+                "ScriptaServices",
+            ],
+            path: "Sources/ScriptaCLI",
+            swiftSettings: extraSwiftSettings,
+            linkerSettings: whisperLinkerSettings
+        ),
         .executableTarget(
             name: "Scripta",
             dependencies: [
                 "ScriptaCore",
+                "ScriptaServices",
                 "CWhisper",
             ],
             path: "Sources/Scripta",
@@ -62,6 +98,16 @@ let package = Package(
                 .linkedFramework("MetalKit"),
                 .linkedLibrary("c++"),
             ] + translationLinker
+        ),
+        .testTarget(
+            name: "ScriptaServicesTests",
+            dependencies: [
+                "ScriptaCore",
+                "ScriptaServices",
+            ],
+            path: "Tests/ScriptaServicesTests",
+            swiftSettings: extraSwiftSettings,
+            linkerSettings: whisperLinkerSettings
         ),
     ]
 )

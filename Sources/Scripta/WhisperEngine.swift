@@ -24,20 +24,13 @@ final class WhisperEngine {
     var onTranscript: ((String) -> Void)?
     var language: String = "en"
 
-    static let defaultModelName = "ggml-base.bin"
+    static let defaultModelName = WhisperModelPaths.defaultModelName
 
-    static var modelDirectory: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("Scripta/models")
-    }
+    static var modelDirectory: URL { WhisperModelPaths.modelDirectory }
 
-    static var defaultModelPath: URL {
-        modelDirectory.appendingPathComponent(defaultModelName)
-    }
+    static var defaultModelPath: URL { WhisperModelPaths.defaultModelPath }
 
-    static var isModelDownloaded: Bool {
-        FileManager.default.fileExists(atPath: defaultModelPath.path)
-    }
+    static var isModelDownloaded: Bool { WhisperModelPaths.isModelDownloaded }
 
     var isMultilingualModel: Bool {
         guard let ctx else { return false }
@@ -74,6 +67,27 @@ final class WhisperEngine {
             bufferLock.unlock()
             onTranscript = nil
             mplog("WhisperEngine: shut down")
+        }
+    }
+
+    /// Free the realtime model so file ASR can use Metal; unlike `shutdown()`,
+    /// a later `loadModel()` is allowed (next recording session).
+    func unloadModel() {
+        processingQueue.sync {
+            guard !isShuttingDown else { return }
+
+            if let ctx {
+                whisper_free(ctx)
+                self.ctx = nil
+            }
+
+            isLoaded = false
+            isProcessing = false
+            bufferLock.lock()
+            sampleBuffer.removeAll()
+            bufferLock.unlock()
+            onTranscript = nil
+            mplog("WhisperEngine: model unloaded")
         }
     }
 

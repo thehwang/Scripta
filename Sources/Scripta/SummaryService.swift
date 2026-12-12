@@ -31,8 +31,20 @@ final class SummaryService: ObservableObject {
         outputLanguageInstruction: String = MeetingLanguage.outputLanguageInstruction(for: "en-US")
     ) async {
         let transcript = entries.map { "[\($0.speaker)] \($0.text)" }.joined(separator: "\n")
-        guard !transcript.isEmpty else {
-            await MainActor.run { lastError = "No transcript to summarize." }
+        await generateSummary(
+            fromTranscriptText: transcript,
+            modelName: modelName,
+            outputLanguageInstruction: outputLanguageInstruction
+        )
+    }
+
+    func generateSummary(
+        fromTranscriptText transcript: String,
+        modelName: String,
+        outputLanguageInstruction: String = MeetingLanguage.outputLanguageInstruction(for: "en-US")
+    ) async {
+        guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            await MainActor.run { lastError = "No final transcript to summarize yet." }
             return
         }
 
