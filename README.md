@@ -27,6 +27,10 @@
   <a href="https://github.com/thehwang/Scripta/releases/latest"><img src="https://img.shields.io/github/v/release/thehwang/Scripta?label=release" alt="Latest release"></a>
 </p>
 
+### What's new in v3.4.11 — Live captions + Final Whisper
+
+After you stop recording, Scripta builds a **Final** transcript locally with whisper.cpp from the saved audio; live captions stay on-screen only and are not the archive. History, Chat, and Summary use that Final transcript, with clear status when Final is still running or fails.
+
 ### What's new in v3.4.7 — Scheduled recordings
 
 Plan named meetings, set **start** and **end** (or start + duration), and Scripta **auto-starts and auto-stops** capture while the app is running — still **100% on your Mac**. Sessions are saved with **titles** in history (not just timestamps). Overlapping schedules are blocked; scheduled runs **do not** pop the summary sheet automatically (summarize manually when you want).
