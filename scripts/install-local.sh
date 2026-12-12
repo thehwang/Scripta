@@ -10,12 +10,15 @@
 #   bash scripts/install-local.sh --no-launch
 #   SCRIPTA_SKIP_BUILD=1 bash scripts/install-local.sh
 #   SCRIPTA_WITH_DEPS=1 bash scripts/install-local.sh   # also install Ollama + models
+#   bash scripts/install-local.sh --skip-build             # reinstall existing build (no rebuild)
+#   bash scripts/install-local.sh --finish                 # alias for --skip-build (resume after interrupt)
 #   bash scripts/install-local.sh --reset-permissions   # wipe TCC grants (opt-in)
 #   bash scripts/install-local.sh --user-install          # install to ~/Applications (not recommended)
 #
 # Why not `swift run`?
 #   Unsigned debug binaries often fail TCC (mic / screen recording). This script
 #   packages a signed .app bundle like production install.sh does.
+# Signing happens once after copy into /Applications (not on the staging copy).
 set -euo pipefail
 
 APP="Scripta"
@@ -50,7 +53,8 @@ usage() {
     echo ""
     echo "Options:"
     echo "  --no-launch              Install/sign only; do not open the app"
-    echo "  --skip-build             Re-sign and reinstall existing build/dist app"
+    echo "  --skip-build             Reinstall existing build/local-install app (no rebuild)"
+    echo "  --finish                 Alias for --skip-build (resume after a cancelled install)"
     echo "  --reset-permissions      Reset mic/screen/speech TCC grants (default: keep)"
     echo "  --user-install           Install to ~/Applications (screen recording may fail)"
     echo "  --with-deps              Also run Ollama + Whisper setup (like install.sh)"
@@ -61,7 +65,7 @@ usage() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-launch) NO_LAUNCH=1 ;;
-        --skip-build) SKIP_BUILD=1 ;;
+        --skip-build|--finish) SKIP_BUILD=1 ;;
         --reset-permissions) RESET_PERMISSIONS=1 ;;
         --user-install) USER_INSTALL=1 ;;
         --with-deps) WITH_DEPS=1 ;;
@@ -74,6 +78,7 @@ done
 
 [ "${SCRIPTA_NO_LAUNCH:-0}" = "1" ] && NO_LAUNCH=1
 [ "${SCRIPTA_SKIP_BUILD:-0}" = "1" ] && SKIP_BUILD=1
+[ "${SCRIPTA_FINISH:-0}" = "1" ] && SKIP_BUILD=1
 [ "${SCRIPTA_RESET_PERMISSIONS:-0}" = "1" ] && RESET_PERMISSIONS=1
 [ "${SCRIPTA_USER_INSTALL:-0}" = "1" ] && USER_INSTALL=1
 [ "${SCRIPTA_WITH_DEPS:-0}" = "1" ] && WITH_DEPS=1
@@ -209,20 +214,61 @@ package_app() {
     ok "Packaged $STAGING_APP"
 }
 
+# codesign can hang waiting for Keychain ACL with no visible prompt (esp. in IDE terminals).
+CODESIGN_TIMEOUT_SEC="${SCRIPTA_CODESIGN_TIMEOUT_SEC:-90}"
+
 sign_app() {
     local target="$1"
     info "Clearing quarantine attributes..."
     xattr -cr "$target"
+    # Interrupted codesign leaves *.cstemp and breaks the next --deep sign.
+    find "$target" -name '*.cstemp' -delete 2>/dev/null || true
 
-    info "Signing with '$CERT_NAME'..."
-    /usr/bin/codesign --force --sign "$CERT_NAME" \
-        --entitlements "$PROJECT_DIR/$ENTITLEMENTS" \
-        --deep "$target"
+    info "Signing with '$CERT_NAME' (timeout ${CODESIGN_TIMEOUT_SEC}s)..."
+    info "If this stalls, unlock Keychain in Terminal.app or re-run after: security set-key-partition-list ..."
+
+    (
+        /usr/bin/codesign --force --sign "$CERT_NAME" \
+            --entitlements "$PROJECT_DIR/$ENTITLEMENTS" \
+            --deep "$target"
+    ) &
+    local sign_pid=$!
+    local waited=0
+    while kill -0 "$sign_pid" 2>/dev/null; do
+        if [ "$waited" -ge "$CODESIGN_TIMEOUT_SEC" ]; then
+            kill "$sign_pid" 2>/dev/null || true
+            wait "$sign_pid" 2>/dev/null || true
+            find "$target" -name '*.cstemp' -delete 2>/dev/null || true
+            fail "codesign timed out after ${CODESIGN_TIMEOUT_SEC}s for $target.
+Likely waiting on Keychain access with no dialog.
+
+In Terminal.app:
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k \"YOUR_LOGIN_PASSWORD\" \\
+    ~/Library/Keychains/login.keychain-db
+  find \"$target\" -name '*.cstemp' -delete
+  bash scripts/dev-test-install.sh --finish"
+        fi
+        sleep 1
+        waited=$((waited + 1))
+        if [ $((waited % 15)) -eq 0 ]; then
+            warn "Still signing… ${waited}s (check for Keychain prompts)"
+        fi
+    done
+    if ! wait "$sign_pid"; then
+        find "$target" -name '*.cstemp' -delete 2>/dev/null || true
+        fail "codesign failed for $target (approve Keychain access in Terminal.app if prompted)"
+    fi
 
     if ! codesign --verify --deep --strict "$target" 2>/dev/null; then
         fail "Code signature verification failed for $target"
     fi
-    ok "Signed and verified: $target"
+
+    local authority
+    authority="$(codesign -dv --verbose=2 "$target" 2>&1 | awk -F= '/^Authority=/{print $2; exit}')"
+    if [ "${authority:-}" != "$CERT_NAME" ]; then
+        fail "Expected Authority=$CERT_NAME, got '${authority:-adhoc}'. Re-run from Terminal.app after unlocking Keychain access for codesign."
+    fi
+    ok "Signed and verified: $target (Authority=$authority)"
 }
 
 build_and_package() {
@@ -233,26 +279,27 @@ build_and_package() {
     info "Building $APP ($BUILD_CONFIG)..."
     swift_cmd build -c "$BUILD_CONFIG"
     package_app
-    sign_app "$STAGING_APP"
+    # Sign only once after copying to /Applications (avoids double Keychain prompts).
 }
 
 use_existing_build() {
     local existing=""
     if [ -d "$PROJECT_DIR/build/dist/$APP.app" ]; then
         existing="$PROJECT_DIR/build/dist/$APP.app"
-    elif [ -d "$PROJECT_DIR/build/$APP.app" ]; then
-        existing="$PROJECT_DIR/build/$APP.app"
     elif [ -d "$STAGING_APP" ]; then
         existing="$STAGING_APP"
+    elif [ -d "$PROJECT_DIR/build/$APP.app" ]; then
+        existing="$PROJECT_DIR/build/$APP.app"
     fi
 
-    [ -n "$existing" ] || fail "--skip-build set but no existing $APP.app found under build/"
+    [ -n "$existing" ] || fail "--skip-build/--finish set but no existing $APP.app found under build/"
 
-    rm -rf "$STAGING_DIR"
-    mkdir -p "$STAGING_DIR"
-    cp -R "$existing" "$STAGING_APP"
+    if [ "$existing" != "$STAGING_APP" ]; then
+        rm -rf "$STAGING_DIR"
+        mkdir -p "$STAGING_DIR"
+        cp -R "$existing" "$STAGING_APP"
+    fi
     ensure_dev_certificate
-    sign_app "$STAGING_APP"
     ok "Using existing build: $existing"
 }
 

@@ -64,12 +64,38 @@ struct ContentView: View {
     @State private var rollingContextText = ""
     @State private var whisperModelState: WhisperModelState = WhisperEngine.isModelDownloaded ? .ready : .missing
     @State private var whisperDownloadProgress: String = ""
+    /// When false during capture, live captions show a short rolling window only.
+    @State private var showFullLiveCaptions = false
 
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private let liveCaptionWindowSeconds: TimeInterval = 45
+    private let liveCaptionMinLines = 6
+    /// Stable committed lines shown in minimal mode (partial is pinned separately).
+    private let minimalStableCaptionLines = 3
 
     enum WhisperModelState { case missing, downloading, ready, failed }
 
     private var isMinimal: Bool { displayMode == DisplayMode.minimal.rawValue }
+
+    private var isLiveCaptionsMode: Bool {
+        recorder.isRecording || recorder.state == .transcribing
+    }
+
+    /// Short-window captions for live UI; expand with `showFullLiveCaptions`.
+    private var visibleLiveCaptionEntries: [TranscriptEntry] {
+        let all = recorder.entries
+        guard !all.isEmpty else { return [] }
+        if showFullLiveCaptions || !isLiveCaptionsMode {
+            return all
+        }
+
+        let cutoff = now.addingTimeInterval(-liveCaptionWindowSeconds)
+        let recentByTime = all.filter { $0.timestamp >= cutoff }
+        if recentByTime.count >= liveCaptionMinLines {
+            return recentByTime
+        }
+        return Array(all.suffix(liveCaptionMinLines))
+    }
 
     private var liveTranscriptText: String {
         recorder.entries.map { "[\($0.speaker)] \($0.text)" }.joined(separator: "\n")
@@ -228,6 +254,7 @@ struct ContentView: View {
     private func handleRecorderStateChange() {
         if recorder.state == .recording {
             resetSummaryUI()
+            showFullLiveCaptions = false
         }
         if recorder.canSummarize && summaryModelManager.isReady && !recorder.suppressAutoSummary {
             showSummary = true
@@ -435,18 +462,38 @@ struct ContentView: View {
         NotificationCenter.default.post(name: .minimalWindowLayoutNeeded, object: nil)
     }
 
+    /// Committed-only stack for minimal; keeps the floating bar readable.
+    private var minimalStableCaptionEntries: [TranscriptEntry] {
+        let committed = recorder.entries.filter(\.isCommitted)
+        return Array(committed.suffix(minimalStableCaptionLines))
+    }
+
+    /// At most one live draft line, pinned under the stable stack.
+    private var minimalPartialCaptionEntry: TranscriptEntry? {
+        guard let last = recorder.entries.last, !last.isCommitted else { return nil }
+        return last
+    }
+
     private var minimalCaptionArea: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            let recentEntries = Array(recorder.entries.suffix(4))
-            if recentEntries.isEmpty {
-                Text(recorder.isRecording ? "Listening..." : "Press ● to start")
+        let stable = minimalStableCaptionEntries
+        let partial = minimalPartialCaptionEntry
+        return VStack(alignment: .leading, spacing: 4) {
+            if stable.isEmpty && partial == nil {
+                Text(recorder.isRecording ? "Listening…" : "Press ● to start")
                     .font(.system(size: scaled(15), weight: .medium))
                     .foregroundStyle(Theme.textMuted)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 12)
             } else {
-                ForEach(Array(recentEntries.enumerated()), id: \.element.id) { idx, entry in
-                    minimalEntryRow(entry, isLatest: idx == recentEntries.count - 1)
+                ForEach(Array(stable.enumerated()), id: \.element.id) { idx, entry in
+                    minimalEntryRow(
+                        entry,
+                        isLatest: partial == nil && idx == stable.count - 1,
+                        isPartial: false
+                    )
+                }
+                if let partial {
+                    minimalEntryRow(partial, isLatest: true, isPartial: true)
                 }
             }
         }
@@ -461,20 +508,25 @@ struct ContentView: View {
         }
     }
 
-    private func minimalEntryRow(_ entry: TranscriptEntry, isLatest: Bool) -> some View {
+    private func minimalEntryRow(_ entry: TranscriptEntry, isLatest: Bool, isPartial: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(entry.speaker)
-                .font(.system(size: scaled(12), weight: .bold))
-                .foregroundStyle(speakerColor(entry.speaker))
-                .frame(width: scaled(52), alignment: .trailing)
+            Circle()
+                .fill(speakerColor(entry.speaker).opacity(isPartial ? 0.55 : 1.0))
+                .frame(width: 6, height: 6)
+                .padding(.top, 6)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.text)
-                    .font(.system(size: scaled(15), weight: isLatest ? .medium : .regular))
-                    .foregroundStyle(isLatest ? .white : Color.white.opacity(0.65))
+                    .font(.system(size: scaled(15), weight: isPartial ? .regular : .medium))
+                    .foregroundStyle(
+                        isPartial
+                            ? Color.white.opacity(0.62)
+                            : (isLatest ? .white : Color.white.opacity(0.88))
+                    )
                     .lineSpacing(scaled(2))
+                    // Minimal: no italic — partial is only slightly dimmer so the bar stays readable.
 
-                if let translated = entry.translatedText, shouldShowTranslation {
+                if let translated = entry.translatedText, shouldShowTranslation, !isPartial {
                     Text(translated)
                         .font(.system(size: scaled(14)))
                         .foregroundStyle(Theme.textSecondary.opacity(0.85))
@@ -482,7 +534,7 @@ struct ContentView: View {
             }
         }
         .padding(.vertical, 3)
-        .opacity(isLatest ? 1.0 : 0.7)
+        .opacity(isPartial ? 0.9 : 1.0)
     }
 
     private var minimalControlBar: some View {
@@ -950,13 +1002,39 @@ struct ContentView: View {
     // MARK: - Transcript Panel
 
     private var transcriptPanel: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Live Transcript")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
+        let visible = visibleLiveCaptionEntries
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isLiveCaptionsMode ? "Live captions" : "Live captions (session)")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text(
+                        isLiveCaptionsMode && !showFullLiveCaptions
+                            ? "Recent \(Int(liveCaptionWindowSeconds))s · partial line is temporary"
+                            : "On-device preview · final transcript runs after stop"
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textMuted)
+                }
                 Spacer()
-                Text("\(recorder.entries.count) entries")
+                if isLiveCaptionsMode || showFullLiveCaptions {
+                    Button {
+                        showFullLiveCaptions.toggle()
+                    } label: {
+                        Text(showFullLiveCaptions ? "Short window" : "Show all")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.accentSoft)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Theme.accent.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(showFullLiveCaptions
+                          ? "Show only the recent caption window"
+                          : "Expand all live captions for this session")
+                }
+                Text("\(visible.count)/\(recorder.entries.count)")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.textMuted)
             }
@@ -968,12 +1046,16 @@ struct ContentView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if recorder.entries.isEmpty {
+                        if visible.isEmpty {
                             emptyTranscriptView
                         }
-                        ForEach(Array(recorder.entries.enumerated()), id: \.element.id) { index, entry in
-                            entryRow(entry, isLast: index == recorder.entries.count - 1)
-                                .id(entry.id)
+                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, entry in
+                            entryRow(
+                                entry,
+                                isLast: index == visible.count - 1,
+                                isPartial: !entry.isCommitted
+                            )
+                            .id(entry.id)
                         }
                     }
                     .padding(.vertical, 8)
@@ -982,6 +1064,9 @@ struct ContentView: View {
                     scrollToBottom(proxy)
                 }
                 .onChange(of: lastEntryText) {
+                    scrollToBottom(proxy)
+                }
+                .onChange(of: showFullLiveCaptions) {
                     scrollToBottom(proxy)
                 }
             }
@@ -993,37 +1078,58 @@ struct ContentView: View {
 
     private var emptyTranscriptView: some View {
         VStack(spacing: 8) {
-            Image(systemName: "waveform")
+            Image(systemName: "captions.bubble")
                 .font(.system(size: 28))
                 .foregroundStyle(Theme.textMuted)
-            Text("Transcript will appear here")
+            Text("Live captions will appear here")
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.textMuted)
+            Text("Final transcript is generated after you stop")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textMuted.opacity(0.8))
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 60)
     }
 
-    private func entryRow(_ entry: TranscriptEntry, isLast: Bool) -> some View {
-        HStack(alignment: .top, spacing: 0) {
-            Text(timeString(entry.timestamp))
-                .font(.system(size: scaled(11), weight: .medium, design: .monospaced))
-                .foregroundStyle(Theme.textMuted)
-                .frame(width: scaled(50), alignment: .leading)
-                .padding(.top, 3)
+    private func entryRow(_ entry: TranscriptEntry, isLast: Bool, isPartial: Bool) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(speakerColor(entry.speaker))
+                .frame(width: 8, height: 8)
+                .padding(.top, 6)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(entry.speaker)
-                    .font(.system(size: scaled(12), weight: .semibold))
-                    .foregroundStyle(speakerColor(entry.speaker))
+                HStack(spacing: 8) {
+                    Text(entry.speaker)
+                        .font(.system(size: scaled(11), weight: .semibold))
+                        .foregroundStyle(speakerColor(entry.speaker))
+                    if isPartial {
+                        Text("partial")
+                            .font(.system(size: scaled(10), weight: .medium))
+                            .foregroundStyle(Theme.textMuted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.white.opacity(0.06), in: Capsule())
+                    }
+                    Spacer(minLength: 0)
+                    Text(timeString(entry.timestamp))
+                        .font(.system(size: scaled(10), weight: .medium, design: .monospaced))
+                        .foregroundStyle(Theme.textMuted.opacity(0.8))
+                }
 
                 Text(entry.text)
-                    .font(.system(size: scaled(14), weight: .regular))
-                    .foregroundStyle(isLast ? .white : Theme.textPrimary)
+                    .font(.system(size: scaled(14), weight: isPartial ? .regular : .medium))
+                    .foregroundStyle(
+                        isPartial
+                            ? Theme.textSecondary
+                            : (isLast ? .white : Theme.textPrimary)
+                    )
+                    .italic(isPartial)
                     .textSelection(.enabled)
                     .lineSpacing(scaled(3))
 
-                if let translated = entry.translatedText, shouldShowTranslation {
+                if let translated = entry.translatedText, shouldShowTranslation, !isPartial {
                     Text(translated)
                         .font(.system(size: scaled(14)))
                         .foregroundStyle(Theme.textSecondary)
@@ -1033,10 +1139,14 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, scaled(12))
-        .background(isLast && recorder.isRecording ? Theme.accent.opacity(0.04) : .clear)
+        .padding(.vertical, scaled(10))
+        .background(
+            isPartial
+                ? Color.white.opacity(0.03)
+                : (isLast && recorder.isRecording ? Theme.accent.opacity(0.04) : .clear)
+        )
         .overlay(alignment: .bottom) {
-            if !isLast { Divider().background(Theme.border).padding(.leading, scaled(70)) }
+            if !isLast { Divider().background(Theme.border).padding(.leading, scaled(28)) }
         }
     }
 

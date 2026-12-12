@@ -29,7 +29,7 @@ else
   $(info Using default Xcode — meeting suggestions require Xcode 26+)
 endif
 
-.PHONY: build run install install-local setup-cert test clean reset-permissions whisper-lib
+.PHONY: build run install install-local dev-test setup-cert test clean reset-permissions whisper-lib
 
 whisper-lib: $(WHISPER_LIB)
 
@@ -104,6 +104,12 @@ run: setup-cert
 
 install-local:
 	@bash scripts/install-local.sh
+
+# Daily local test loop: build → overwrite /Applications → Scripta Dev sign → verify → launch
+# Prefer Terminal.app so Keychain can prompt. Example: make dev-test
+# Args: make dev-test ARGS='--finish' / ARGS='--reset-permissions'
+dev-test:
+	@bash scripts/dev-test-install.sh $(ARGS)
 
 install: setup-cert
 	@set -e; \
