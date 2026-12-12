@@ -71,9 +71,14 @@ struct HistoryDetailView: View {
         }
     }
 
+    private var canUseFinalChat: Bool {
+        session.hasFinalTranscript && !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var actionBar: some View {
         HStack(spacing: 10) {
             Button {
+                guard canUseFinalChat || showChat else { return }
                 showChat.toggle()
             } label: {
                 Label(showChat ? "Hide Chat" : "Ask AI", systemImage: "bubble.left.and.bubble.right")
@@ -81,8 +86,8 @@ struct HistoryDetailView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(!isModelReady || transcript.isEmpty)
-            .help("Chat with AI about this meeting")
+            .disabled(!isModelReady || !canUseFinalChat)
+            .help(canUseFinalChat ? "Chat with AI about this final transcript" : askAIDisabledHelp)
 
             Button {
                 regenerateSummary()
@@ -95,7 +100,8 @@ struct HistoryDetailView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(!isModelReady || summaryService.isGenerating || transcript.isEmpty)
+            .disabled(!isModelReady || summaryService.isGenerating || !canUseFinalChat)
+            .help(canUseFinalChat ? "Re-generate summary from final transcript" : askAIDisabledHelp)
 
             Spacer()
 
@@ -136,11 +142,27 @@ struct HistoryDetailView: View {
             }
             infoItem(icon: "text.bubble", label: "Entries", value: "\(session.entryCount)")
             infoItem(icon: "globe", label: "Language", value: session.language)
+            infoItem(
+                icon: session.hasFinalTranscript ? "checkmark.seal" : "exclamationmark.triangle",
+                label: "Transcript",
+                value: session.transcriptStatusLabel
+            )
             Spacer()
         }
         .padding(12)
         .background(Theme.surface.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border, lineWidth: 0.5))
+    }
+
+    private var askAIDisabledHelp: String {
+        switch session.transcriptStatus {
+        case .finalFailed:
+            return "Final transcription failed — no archive chat until Final succeeds"
+        case .finalizing:
+            return "Waiting for final Whisper transcript"
+        case .final, .none:
+            return "No final transcript on disk"
+        }
     }
 
     private func infoItem(icon: String, label: String, value: String) -> some View {
@@ -163,36 +185,56 @@ struct HistoryDetailView: View {
     private var transcriptCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Transcript")
+                Text("Final transcript")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                 Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(transcript, forType: .string)
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textMuted)
+                if !transcript.isEmpty {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(transcript, forType: .string)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy final transcript")
                 }
-                .buttonStyle(.plain)
-                .help("Copy transcript")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
             Divider().background(Theme.border)
 
-            Text(transcript)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.textPrimary)
-                .textSelection(.enabled)
-                .lineSpacing(4)
-                .padding(14)
+            if transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(transcriptEmptyMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(14)
+            } else {
+                Text(transcript)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textPrimary)
+                    .textSelection(.enabled)
+                    .lineSpacing(4)
+                    .padding(14)
+            }
         }
         .background(Theme.surface.opacity(0.5))
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border, lineWidth: 0.5))
+    }
+
+    private var transcriptEmptyMessage: String {
+        switch session.transcriptStatus {
+        case .finalFailed:
+            return "Final Whisper transcription failed. Live captions were not saved. Retry from the main window if audio is still available, or open the session folder for audio files."
+        case .finalizing:
+            return "Final transcript is still generating…"
+        case .final, .none:
+            return "No final transcript on disk for this session."
+        }
     }
 
     private func summaryCard(_ text: String) -> some View {
@@ -267,6 +309,7 @@ struct HistoryDetailView: View {
     }
 
     private func regenerateSummary() {
+        guard canUseFinalChat else { return }
         let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         Task {
@@ -279,30 +322,12 @@ struct HistoryDetailView: View {
                 summary = newSummary
                 ScriptExporter.updateTranscriptStatus(
                     in: session.folderURL,
-                    status: session.transcriptStatus ?? .final,
+                    status: .final,
                     entryCount: nil,
                     engine: nil,
                     hasSummary: true
                 )
             }
         }
-    }
-
-    private func parseTranscriptEntries(_ text: String) -> [TranscriptEntry] {
-        var entries: [TranscriptEntry] = []
-        let lines = text.components(separatedBy: "\n")
-        for line in lines {
-            guard line.hasPrefix("[") else { continue }
-            guard let closeBracket = line.firstIndex(of: "]") else { continue }
-            let afterBracket = line[line.index(after: closeBracket)...]
-            guard afterBracket.hasPrefix(" ") else { continue }
-            let rest = afterBracket.dropFirst()
-            guard let colonIdx = rest.firstIndex(of: ":") else { continue }
-            let speaker = String(rest[rest.startIndex..<colonIdx])
-            let content = String(rest[rest.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
-            guard !content.isEmpty else { continue }
-            entries.append(TranscriptEntry(speaker: speaker, text: content))
-        }
-        return entries
     }
 }

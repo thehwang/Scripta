@@ -207,6 +207,11 @@ struct ContentView: View {
             .onChange(of: showChatPanel) { _, _ in
                 requestFullWindowLayout(animated: true, widthOnly: true)
             }
+            .onChange(of: canOpenArchiveChat) { _, allowed in
+                if !allowed, !recorder.isRecording, showChatPanel {
+                    showChatPanel = false
+                }
+            }
             .onChange(of: suggestionsEnabled) { _, enabled in
                 if !enabled { suggestionCoordinator.reset() }
             }
@@ -307,14 +312,48 @@ struct ContentView: View {
         }
     }
 
+    /// Live captions only while recording; after stop, Chat uses Final Whisper text only.
     private var chatTranscriptText: String {
-        if recorder.isRecording, !rollingContextText.isEmpty {
-            return rollingContextText
+        if recorder.isRecording {
+            if !rollingContextText.isEmpty { return rollingContextText }
+            return liveTranscriptText
         }
-        return liveTranscriptText
+        if recorder.isBusyAfterStop {
+            return ""
+        }
+        let finalText = recorder.finalTranscriptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if recorder.transcriptStatus == .final, !finalText.isEmpty {
+            return finalText
+        }
+        if recorder.transcriptStatus == .final, !recorder.exportedFilePath.isEmpty {
+            let url = URL(fileURLWithPath: recorder.exportedFilePath).appendingPathComponent("transcript.md")
+            if let disk = try? String(contentsOf: url, encoding: .utf8) {
+                let trimmed = disk.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return ""
+    }
+
+    private var canOpenArchiveChat: Bool {
+        if recorder.isRecording { return true }
+        if recorder.isBusyAfterStop { return false }
+        return recorder.canSummarize
+    }
+
+    private var chatPanelHelp: String {
+        if showChatPanel { return "Hide chat panel" }
+        if recorder.isRecording { return "Open chat panel (live context)" }
+        if recorder.isBusyAfterStop { return "Waiting for final Whisper transcript" }
+        if recorder.transcriptStatus == .finalFailed {
+            return "Final transcript failed — Retry Final first"
+        }
+        if canOpenArchiveChat { return "Open chat panel (final transcript)" }
+        return "Chat needs a final Whisper transcript"
     }
 
     private func openAskAI(with question: String) {
+        guard canOpenArchiveChat else { return }
         if isMinimal {
             switchToMode(.full)
         }
@@ -707,10 +746,12 @@ struct ContentView: View {
             TopBarIconButton(
                 systemName: showChatPanel ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
                 isActive: showChatPanel,
-                help: showChatPanel ? "Hide chat panel" : "Open chat panel"
+                help: chatPanelHelp
             ) {
+                guard canOpenArchiveChat || showChatPanel else { return }
                 showChatPanel.toggle()
             }
+            .opacity(canOpenArchiveChat || showChatPanel ? 1 : 0.4)
             .padding(.trailing, 2)
 
             fontSizeControls

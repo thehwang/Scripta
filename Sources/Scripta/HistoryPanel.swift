@@ -153,10 +153,15 @@ struct HistoryPanel: View {
                     }
 
                     HStack(spacing: 10) {
+                        Text(session.transcriptStatusLabel)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(session.hasFinalTranscript ? Theme.accent : Color.orange.opacity(0.9))
                         if session.duration > 0 {
                             Label(session.durationText, systemImage: "clock")
                         }
-                        Label("\(session.entryCount) entries", systemImage: "text.bubble")
+                        if session.hasFinalTranscript {
+                            Label("\(session.entryCount) entries", systemImage: "text.bubble")
+                        }
                         if session.hasSummary {
                             Label("Summary", systemImage: "sparkles")
                         }
@@ -191,10 +196,16 @@ struct HistoryPanel: View {
     }
 
     private func transcriptPreview(for session: MeetingSession) -> String {
+        guard session.hasFinalTranscript else { return "" }
         let transcript = store.loadTranscript(for: session)
         let lines = transcript.components(separatedBy: "\n")
-            .filter { $0.hasPrefix("[") && $0.contains("]:") }
-        guard let first = lines.first else { return "" }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("[") && $0.contains("]") }
+        guard let first = lines.first else {
+            let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            return trimmed.count > 80 ? String(trimmed.prefix(80)) + "..." : trimmed
+        }
         if first.count > 80 { return String(first.prefix(80)) + "..." }
         return first
     }

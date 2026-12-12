@@ -233,6 +233,7 @@ public struct StoredSession: Codable, Equatable, Sendable {
     }
 
     public func jsonObject() -> [String: Any] {
+        // list()/export only surface sessions with transcript.md (Final Whisper archive).
         var obj: [String: Any] = [
             "id": id,
             "folder": folder,
@@ -241,6 +242,7 @@ public struct StoredSession: Codable, Equatable, Sendable {
             "language": language,
             "has_summary": hasSummary,
             "has_audio": hasAudio,
+            "transcript_status": "final",
         ]
         if let title, !title.isEmpty { obj["title"] = title }
         if let date {

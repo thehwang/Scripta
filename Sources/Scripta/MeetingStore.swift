@@ -67,6 +67,27 @@ struct MeetingSession: Identifiable {
         if m > 0 { return "\(m)m \(s)s" }
         return "\(s)s"
     }
+
+    /// History/Chat/Summary only use Final Whisper archives (legacy nil = pre-status sessions with transcript.md).
+    var hasFinalTranscript: Bool {
+        switch transcriptStatus {
+        case .final, .none:
+            return true
+        case .finalizing, .finalFailed:
+            return false
+        }
+    }
+
+    var transcriptStatusLabel: String {
+        switch transcriptStatus {
+        case .final, .none:
+            return "Final"
+        case .finalizing:
+            return "Finalizing"
+        case .finalFailed:
+            return "Final failed"
+        }
+    }
 }
 
 final class MeetingStore: ObservableObject {
@@ -149,6 +170,7 @@ final class MeetingStore: ObservableObject {
     }
 
     func loadTranscript(for session: MeetingSession) -> String {
+        guard session.hasFinalTranscript else { return "" }
         let url = session.folderURL.appendingPathComponent("transcript.md")
         return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
@@ -182,6 +204,10 @@ final class MeetingStore: ObservableObject {
 
     private func countTranscriptEntries(at url: URL) -> Int {
         guard let content = try? String(contentsOf: url, encoding: .utf8) else { return 0 }
-        return content.components(separatedBy: "\n").filter { $0.hasPrefix("[") && $0.contains("]:") }.count
+        // Final Whisper: `[0:25 → 0:29] text`; legacy live export: `[HH:mm:ss] Speaker: text`
+        return content.components(separatedBy: "\n").filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return trimmed.hasPrefix("[") && trimmed.contains("]")
+        }.count
     }
 }
