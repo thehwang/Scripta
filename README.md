@@ -27,6 +27,10 @@
   <a href="https://github.com/thehwang/Scripta/releases/latest"><img src="https://img.shields.io/github/v/release/thehwang/Scripta?label=release" alt="Latest release"></a>
 </p>
 
+### What's new in v3.4.12 — Agent Skill CLI
+
+Ship a headless **`scripta-cli`** zip and `scripts/install-skill.sh` so Agents can install CLI + Whisper model without Scripta.app. Skill package under `skills/scripta-meeting-assistant/`.
+
 ### What's new in v3.4.11 — Live captions + Final Whisper
 
 After you stop recording, Scripta builds a **Final** transcript locally with whisper.cpp from the saved audio; live captions stay on-screen only and are not the archive. History, Chat, and Summary use that Final transcript, with clear status when Final is still running or fails.

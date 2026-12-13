@@ -52,11 +52,30 @@ jobs:
           cp scripts/install.sh build/dist/install.sh
           cd build/dist && zip -r ../../Scripta-macos15.zip Scripta.app install.sh
 
+      - name: Package CLI zip
+        run: |
+          BIN_PATH="$(swift build -c release --show-bin-path)"
+          DIST_DIR="build/cli-dist"
+          mkdir -p "$DIST_DIR"
+          cp "$BIN_PATH/scripta-cli" "$DIST_DIR/scripta-cli"
+          chmod +x "$DIST_DIR/scripta-cli"
+          xattr -cr "$DIST_DIR/scripta-cli" || true
+          /usr/bin/codesign --force --sign - "$DIST_DIR/scripta-cli" || true
+          cp scripts/install-skill.sh "$DIST_DIR/install-skill.sh"
+          chmod +x "$DIST_DIR/install-skill.sh"
+          (cd "$DIST_DIR" && zip -r ../../scripta-cli-macos.zip scripta-cli install-skill.sh)
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: Scripta-macos15
           path: Scripta-macos15.zip
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scripta-cli-macos
+          path: scripta-cli-macos.zip
 
   build-macos26:
     runs-on: macos-26
@@ -191,6 +210,12 @@ jobs:
           name: Scripta-macos14
           path: artifacts/
 
+      - name: Download CLI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: scripta-cli-macos
+          path: artifacts/
+
       - name: Prepare release notes
         run: |
           cat > /tmp/release-notes.md <<'EOF'
@@ -201,19 +226,26 @@ jobs:
           | `Scripta-macos26.zip` | macOS 26+ | Yes (Apple Translation) | Yes (Apple Intelligence) |
           | `Scripta-macos15.zip` | macOS 15–25 | Yes (Apple Translation) | No |
           | `Scripta-macos14.zip` | macOS 14 | No | No |
+          | `scripta-cli-macos.zip` | macOS 14+ (Apple Silicon) | Agent / Skill CLI only (no GUI) | — |
 
-          ### One-line install:
+          ### App one-line install:
           ```bash
           curl -fsSL https://raw.githubusercontent.com/thehwang/Scripta/main/scripts/install.sh | bash
           ```
           Auto-detects your macOS version, downloads the right zip, installs app + Ollama + AI model + Whisper speech model, and launches.
 
-          ### Or install manually:
-          Download the zip above, then `unzip` and `bash install.sh`.
+          ### Skill / CLI only (no Scripta.app):
+          ```bash
+          curl -fsSL https://raw.githubusercontent.com/thehwang/Scripta/main/scripts/install-skill.sh | bash
+          ```
+          Installs `scripta-cli` + Whisper model under `~/Library/Application Support/Scripta/`. Optional summaries: `SCRIPTA_INSTALL_OLLAMA=1` with the same command.
 
-          ### What's new in v3.4.11
-          - After stop, Scripta builds a **Final** whisper.cpp transcript from saved audio; live captions stay on-screen only
-          - History, Chat, and Summary use that Final archive, with clear status when Final is still running or fails
+          ### Or install manually:
+          Download the zip above, then `unzip` and `bash install.sh` (app) or `bash install-skill.sh` (CLI).
+
+          ### What's new in v3.4.12
+          - Release asset **`scripta-cli-macos.zip`** + `install-skill.sh` for Agent / Skill installs (no GUI)
+          - Skill package `skills/scripta-meeting-assistant/` orchestrates local doctor / process / session
           EOF
 
       - name: Create or update GitHub Release
@@ -250,7 +282,7 @@ jobs:
             return 1
           }
 
-          for zip in artifacts/Scripta-macos26.zip artifacts/Scripta-macos15.zip artifacts/Scripta-macos14.zip; do
+          for zip in artifacts/Scripta-macos26.zip artifacts/Scripta-macos15.zip artifacts/Scripta-macos14.zip artifacts/scripta-cli-macos.zip; do
             [ -f "$zip" ] || continue
             upload_with_retry "$zip"
             sleep 5
